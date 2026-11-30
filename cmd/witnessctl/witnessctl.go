@@ -1,8 +1,11 @@
 package main
 
 import (
+	"crypto/mldsa"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"io"
@@ -15,6 +18,7 @@ import (
 
 	"filippo.io/torchwood"
 	"filippo.io/torchwood/internal/witness"
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/mod/sumdb/note"
 	sigsum "sigsum.org/sigsum-go/pkg/crypto"
 	"sigsum.org/sigsum-go/pkg/merkle"
@@ -34,6 +38,7 @@ func usage() {
 	fmt.Println("    add-sigsum-log -db <path> -key <hex-encoded key>")
 	fmt.Println("    pull-logs -db <path> -source <witness url> [-verbose]")
 	fmt.Println("    list-logs -db <path>")
+	fmt.Println("    gen-witness-key -name <witness name> -key-file <path>")
 	os.Exit(1)
 }
 
@@ -113,6 +118,12 @@ func main() {
 		fs.Parse(os.Args[2:])
 		db := openDB(*dbFlag)
 		listLogs(db)
+
+	case "gen-witness-key":
+		nameFlag := fs.String("name", "", "witness name")
+		keyFileFlag := fs.String("key-file", "", "path to write the key file to")
+		fs.Parse(os.Args[2:])
+		genWitnessKey(*nameFlag, *keyFileFlag)
 
 	default:
 		usage()
@@ -347,6 +358,40 @@ func listLogs(db *sqlite.Conn) {
 	}); err != nil {
 		log.Fatalf("Error listing logs: %v", err)
 	}
+}
+
+// genWitnessKey generates an ML-DSA-44 witness key,
+// writes it to a PKCS#8 PEM file,
+// and prints its verifier key.
+func genWitnessKey(name, keyFile string) {
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		log.Fatalf("Error generating key: %v", err)
+	}
+	signer, err := torchwood.NewCosignatureSigner(name, key)
+	if err != nil {
+		log.Fatalf("Error computing verifier key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		log.Fatalf("Error encoding key: %v", err)
+	}
+	f, err := os.OpenFile(keyFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		log.Fatalf("Error creating key file: %v", err)
+	}
+	if err := pem.Encode(f, &pem.Block{Type: "PRIVATE KEY", Bytes: der}); err != nil {
+		log.Fatalf("Error writing key file: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		log.Fatalf("Error writing key file: %v", err)
+	}
+	sshKey, err := ssh.NewPublicKey(key.PublicKey())
+	if err != nil {
+		log.Fatalf("Error computing SSH fingerprint: %v", err)
+	}
+	log.Printf("Wrote witness key to %q with SSH fingerprint %s.", keyFile, ssh.FingerprintSHA256(sshKey))
+	fmt.Println(signer.Verifier().String())
 }
 
 func sqlitexExec(conn *sqlite.Conn, query string, resultFn func(stmt *sqlite.Stmt) error, args ...any) error {
