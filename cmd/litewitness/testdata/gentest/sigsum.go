@@ -8,12 +8,14 @@ import (
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/url"
 
@@ -152,6 +154,31 @@ func genMLDSA(seed []byte) {
 	sig = append(sig, rawSig...)
 	sigLine := "— " + signer.Name() + " " + base64.StdEncoding.EncodeToString(sig) + "\n"
 	fmt.Printf("- checkpoint (size 1):\n%s\n%s", checkpoint, sigLine)
+
+	h := hkdf.New(sha256.New, seed, []byte("litewitness gentest"), []byte("witness"))
+	witSeed := make([]byte, mldsa.PrivateKeySize)
+	if _, err := io.ReadFull(h, witSeed); err != nil {
+		log.Fatal(err)
+	}
+	witKey, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), witSeed)
+	if err != nil {
+		log.Fatal(err)
+	}
+	witSigner, err := torchwood.NewCosignatureSigner("example.com/witness", witKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("- witness vkey: %s\n", witSigner.Verifier().String())
+	witSSHKey, err := ssh.NewPublicKey(witKey.PublicKey())
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("- witness key fingerprint: %s\n", ssh.FingerprintSHA256(witSSHKey))
+	der, err := x509.MarshalPKCS8PrivateKey(witKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("- witness key:\n%s", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
 }
 
 func noteKeyHash(name string, key []byte) uint32 {

@@ -41,6 +41,7 @@ func TestScript(t *testing.T) {
 				cmd.Args = append(cmd.Args, "-cover")
 			}
 			cmd.Args = append(cmd.Args, "filippo.io/torchwood/cmd/witnessctl")
+			cmd.Args = append(cmd.Args, "filippo.io/torchwood/cmd/liteagent")
 			cmd.Args = append(cmd.Args, "filippo.io/torchwood/cmd/litebastion")
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
