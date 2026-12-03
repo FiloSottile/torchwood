@@ -6,6 +6,9 @@ The Torchwood repository is a collection of open-source tooling for tlogs.
     
     It implements [c2sp.org/tlog-witness][].
 
+  - [liteagent][] is a minimal ssh-agent serving key files, including ML-DSA-44.
+    It pairs well with litewitness.
+
   - [litebastion][] (and [filippo.io/torchwood/bastion][]) is a public-service
     reverse proxy.
     
@@ -22,6 +25,7 @@ The Torchwood repository is a collection of open-source tooling for tlogs.
 [tlog client]: https://pkg.go.dev/filippo.io/torchwood#Client
 [litebastion]: /cmd/litebastion/README.md
 [litewitness]: /cmd/litewitness/README.md
+[liteagent]: /cmd/liteagent/README.md
 [c2sp.org/tlog-witness]: https://c2sp.org/tlog-witness
 [c2sp.org/https-bastion]: https://c2sp.org/https-bastion
 [c2sp.org/signed-note]: https://c2sp.org/signed-note
