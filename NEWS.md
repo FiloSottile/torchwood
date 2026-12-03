@@ -21,7 +21,18 @@
 - Added support for passing the -key flag several times, allowing for
   making multiple cosignatures.
 
-- Added support for ML-DSA-44 keys.
+- Added support for ML-DSA-44 witness keys.
+
+### witnessctl
+
+- Added `gen-witness-key` command, which generates an ML-DSA-44 witness key
+  file for liteagent.
+
+### liteagent
+
+- New command, a minimal ssh-agent that serves key files.
+  (Other ssh-agents are still supported, but this one does explicitly support
+  ML-DSA-44 keys, which has not rolled out in some other contemporaries.)
 
 ### mpt
 

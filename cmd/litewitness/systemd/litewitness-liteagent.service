@@ -1,0 +1,11 @@
+[Unit]
+Description=Litewitness Key Agent
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=/bin/rm -f /var/run/litewitness.sock
+ExecStart=/usr/local/bin/liteagent -listen /var/run/litewitness.sock \
+	-key-file /etc/litewitness/litewitness.pem
+Restart=always
+RestartSteps=10
+RestartMaxDelaySec=1m

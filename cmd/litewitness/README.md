@@ -12,10 +12,10 @@ To install it, use `go install`.
 
 ```
 # from anywhere
-go install filippo.io/torchwood/cmd/{litewitness,witnessctl}@latest
+go install filippo.io/torchwood/cmd/{litewitness,witnessctl,liteagent}@latest
 
 # from within a source tree
-go install filippo.io/torchwood/cmd/{litewitness,witnessctl}
+go install filippo.io/torchwood/cmd/{litewitness,witnessctl,liteagent}
 ```
 
 litewitness has no config file. All configuration is done via command line flags
@@ -52,6 +52,15 @@ Example of starting a dedicated ssh-agent and loading a key:
 ```
 ssh-agent -a litewitness.sock
 SSH_AUTH_SOCK=litewitness.sock ssh-add litewitness.pem
+```
+
+OpenSSH's ssh-agent doesn't currently hold ML-DSA-44 keys. As an alternative,
+[liteagent](/cmd/liteagent/README.md) serves them from a key file generated
+with `witnessctl gen-witness-key`:
+
+```
+witnessctl gen-witness-key -name example.com/foo -key-file litewitness.pem
+liteagent -listen litewitness.sock -key-file litewitness.pem
 ```
 
     -listen string
@@ -126,6 +135,12 @@ bastion, for logs that don't have a per-log bastion endpoint.
 
 The `add-sigsum-log` command is a helper that adds a new Sigsum log, computing
 the origin and key from a 32-byte hex-encoded Ed25519 public key.
+
+    witnessctl gen-witness-key -name <witness name> -key-file <path>
+
+The `gen-witness-key` command generates a new ML-DSA-44 witness key, writes it
+to the given path as a PKCS#8 PEM file for liteagent, and prints its verifier
+key and SSH fingerprint.
 
     witnessctl list-logs -db <path>
 

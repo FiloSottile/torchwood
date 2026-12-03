@@ -1,6 +1,10 @@
 [Unit]
 Description=Litewitness Transparency Log Witness
-Wants=network-online.target litewitness-ssh-agent.service
+# Two options here: the default is liteagent, which can handle multiple key types
+# (namely, both Ed25519 and ML-DSA-44 keys).
+# To use OpenSSH's ssh-agent instead (Ed25519 only),
+# want 'litewitness-ssh-agent.service' instead.
+Wants=network-online.target litewitness-liteagent.service
 StartLimitIntervalSec=0
 
 [Service]
