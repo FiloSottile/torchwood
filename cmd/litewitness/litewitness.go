@@ -251,6 +251,10 @@ func connectToSSHAgent(sshAgent string, bastionKey string, witnessKeys []string)
 			fatal(fmt.Sprintf("bastion key %s not found in ssh-agent", bastionKey),
 				"available", strings.Join(allKeys, " "))
 		}
+		// c2sp.org/https-bastion identifies backends by Ed25519 key only.
+		if _, ok := bastionSigner.Public().(ed25519.PublicKey); !ok {
+			fatal("bastion key must be an Ed25519 key", "fingerprint", bastionKey)
+		}
 	}
 
 	var witnessSigners []*signer

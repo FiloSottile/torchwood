@@ -24,6 +24,10 @@ wait litewitness
 stderr vkeys="${VKEY@R}"
 stderr 'shutting down'
 
+# the bastion protocol only identifies backends by Ed25519 key
+! exec litewitness -listen=localhost:7384 -ssh-agent=$SSH_AUTH_SOCK -name=example.com/witness -key=SHA256:R7zBcbGhSDV2QidqrhqmkvdQfmpFUumYAP5W7uoNmHY -bastion-key=SHA256:R7zBcbGhSDV2QidqrhqmkvdQfmpFUumYAP5W7uoNmHY
+stderr 'bastion key must be an Ed25519 key'
+
 # generate a new key with witnessctl and check that liteagent serves it
 exec witnessctl gen-witness-key -name example.com/witness2 -key-file new_key.pem
 stdout '^example.com/witness2\+[0-9a-f]{8}\+'
