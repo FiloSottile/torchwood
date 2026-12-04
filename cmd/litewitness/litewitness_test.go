@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"filippo.io/torchwood"
 	"github.com/rogpeppe/go-internal/testscript"
+	"golang.org/x/mod/sumdb/note"
 )
 
 func TestMain(m *testing.M) {
@@ -120,6 +122,27 @@ func TestScript(t *testing.T) {
 				}
 				if got := strings.Count(ts.ReadFile(args[0]), "\n"); got != count {
 					ts.Fatalf("%v has %d lines, not %d", args[0], got, count)
+				}
+			},
+			// verify-cosig checks that the cosignature lines a witness returned for an add-checkpoint request verify under vkey, once appended to the checkpoint in that request.
+			"verify-cosig": func(ts *testscript.TestScript, neg bool, args []string) {
+				if neg {
+					ts.Fatalf("unsupported: !verify-cosig")
+				}
+				if len(args) != 3 {
+					ts.Fatalf("usage: verify-cosig <add-checkpoint-request-file> <cosignatures-file> <vkey>")
+				}
+				v, err := torchwood.NewCosignatureVerifier(args[2])
+				if err != nil {
+					ts.Fatalf("invalid vkey: %v", err)
+				}
+				_, checkpoint, ok := strings.Cut(ts.ReadFile(args[0]), "\n\n")
+				if !ok {
+					ts.Fatalf("%v is not an add-checkpoint request: no blank line after the old size", args[0])
+				}
+				msg := checkpoint + ts.ReadFile(args[1])
+				if _, err := note.Open([]byte(msg), note.VerifierList(v)); err != nil {
+					ts.Fatalf("cosignature in %v does not verify: %v", args[1], err)
 				}
 			},
 		},
