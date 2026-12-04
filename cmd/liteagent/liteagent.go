@@ -80,9 +80,8 @@ func main() {
 		}
 		go func() {
 			defer conn.Close()
-			if err := agent.ServeAgent(keyring, conn); err != nil {
-				slog.Debug("agent connection closed", "err", err)
-			}
+			err := agent.ServeAgent(keyring, conn)
+			slog.Debug("agent connection closed", "err", err)
 		}()
 	}
 }
