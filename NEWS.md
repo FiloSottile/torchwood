@@ -1,5 +1,11 @@
 ## Unreleased
 
+### mpt
+
+- New package with a Merkle Patricia Trie implementation.
+
+## v0.11.0
+
 ### torchwood
 
 - Added `CosignatureSigner.SignSubtreeRaw` and
@@ -33,10 +39,6 @@
 - New command, a minimal ssh-agent that serves key files.
   (Other ssh-agents are still supported, but this one does explicitly support
   ML-DSA-44 keys, which has not rolled out in some other contemporaries.)
-
-### mpt
-
-- New package with a Merkle Patricia Trie implementation.
 
 ## v0.10.0
 
