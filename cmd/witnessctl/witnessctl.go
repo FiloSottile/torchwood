@@ -331,14 +331,8 @@ func listLogs(db *sqlite.Conn) {
 		'origin', l.origin,
 		'size', l.tree_size,
 		'root_hash', l.tree_hash,
-		'keys', COALESCE(
-			(SELECT json_group_array(k.key) FROM key k WHERE k.origin = l.origin),
-			json_array()
-		),
-		'bastions', COALESCE(
-			(SELECT json_group_array(b.bastion) FROM bastion b WHERE b.origin = l.origin),
-			json_array()
-		))
+		'keys', json((SELECT json_group_array(k.key) FROM key k WHERE k.origin = l.origin)),
+		'bastions', json((SELECT json_group_array(b.bastion) FROM bastion b WHERE b.origin = l.origin)))
 	FROM log l
 	ORDER BY l.origin
 	`, func(stmt *sqlite.Stmt) error {
