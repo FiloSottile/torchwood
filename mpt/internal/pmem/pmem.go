@@ -23,6 +23,7 @@ import (
 	"hash"
 	"io"
 	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -100,6 +101,10 @@ var (
 	// disk-length patches, so the minimum would be 8MB + 16 bytes,
 	// but we bump the patch block size to 16 MB instead.
 	maxPatch = 16 << 20
+
+	// maxDiskBuf is the maximum number of pending bytes buffered for
+	// contiguous tail appends to the disk-only file.
+	maxDiskBuf = 64 << 10
 )
 
 // SetMaxMem sets the virtual memory size reserved during [Create] and [Open],
@@ -191,10 +196,11 @@ type Mem struct {
 	patched     int // length of “patched” section of memory
 	current     *writer
 	next        *writer
-	disk        File  // disk-only (not in memory) storage
-	diskOff     int64 // offset where user writes begin
-	diskSize    int64 // logical size of disk-only data
-	diskPatched int64 // last diskSize recorded in patch
+	disk        File   // disk-only (not in memory) storage
+	diskOff     int64  // offset where user writes begin
+	diskSize    int64  // logical size of disk-only data
+	diskPatched int64  // last diskSize recorded in patch
+	diskBuf     []byte // pending tail appends [diskSize-len(diskBuf) .. diskSize)
 	patch       []byte
 	group       int // group start in patch, or -1 if not in group
 	groupData   int // total group data
@@ -565,6 +571,9 @@ func (m *Mem) readFile(r *reader) error {
 			return err
 		}
 	}
+	if err := m.flushDiskBuf(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -589,12 +598,19 @@ func (m *Mem) replay(patch []byte) error {
 		}
 		if isDisk {
 			// disk patch
-			if count > 0 {
-				if _, err := m.disk.WriteAt(patch[:count], m.diskOff+int64(off)); err != nil {
-					return m.broken(err)
-				}
+			if m.disk == nil || int64(off) > math.MaxInt64-m.diskOff || int64(count) > math.MaxInt64-m.diskOff-int64(off) {
+				return m.broken(errCorrupt)
 			}
-			m.diskSize = max(m.diskSize, int64(off+count))
+			if count > 0 {
+				if err := m.writeDisk(patch[:count], int64(off)); err != nil {
+					return err
+				}
+			} else if int64(off) > m.diskSize {
+				if err := m.flushDiskBuf(); err != nil {
+					return err
+				}
+				m.diskSize = int64(off)
+			}
 		} else {
 			// memory patch
 			if off+count > uint64(len(m.mem)) {
@@ -721,6 +737,22 @@ func (m *Mem) Mutate(dst, src []byte) error {
 	})
 }
 
+// flushDiskBuf writes any pending disk-only appends to m.disk.
+// It runs at the start of flushPatch (so m.disk has all flushed writes
+// before maybeCompact syncs m.disk and abandons older patch frames) and
+// at the end of Open patch replay.
+func (m *Mem) flushDiskBuf() error {
+	if len(m.diskBuf) == 0 {
+		return nil
+	}
+	off := m.diskSize - int64(len(m.diskBuf))
+	if _, err := m.disk.WriteAt(m.diskBuf, m.diskOff+off); err != nil {
+		return m.broken(err)
+	}
+	m.diskBuf = m.diskBuf[:0]
+	return nil
+}
+
 // WriteDisk writes src to the disk-only file at offset off.
 // It guarantees that on recovery after a crash,
 // all disk writes that occurred in or before
@@ -731,18 +763,54 @@ func (m *Mem) WriteDisk(src []byte, off int64) error {
 	if m.err != nil {
 		return m.err
 	}
+	if m.disk == nil {
+		return fmt.Errorf("no disk file")
+	}
+	if off < 0 || off > math.MaxInt64-m.diskOff || int64(len(src)) > math.MaxInt64-m.diskOff-off {
+		return fmt.Errorf("disk write out of range")
+	}
 	if len(src) == 0 {
 		return nil
 	}
 	return m.mutate(uint64(off)<<1|1, src, func() error {
-		_, err := m.disk.WriteAt(src, m.diskOff+off)
-		if err != nil {
-			return m.broken(err)
+		if err := m.writeDisk(src, off); err != nil {
+			return err
 		}
-		m.diskSize = max(m.diskSize, off+int64(len(src)))
 		m.diskPatched = max(m.diskPatched, off+int64(len(src)))
 		return nil
 	})
+}
+
+// writeDisk buffers contiguous tail appends up to maxDiskBuf and keeps
+// diskBuf aligned with [m.diskSize-len(m.diskBuf) .. m.diskSize).
+func (m *Mem) writeDisk(src []byte, off int64) error {
+	end := off + int64(len(src))
+	bufOff := m.diskSize - int64(len(m.diskBuf))
+	switch {
+	case off == m.diskSize && len(src) < maxDiskBuf:
+		if len(m.diskBuf)+len(src) > maxDiskBuf {
+			if err := m.flushDiskBuf(); err != nil {
+				return err
+			}
+		}
+		if cap(m.diskBuf) == 0 {
+			m.diskBuf = make([]byte, 0, maxDiskBuf)
+		}
+		m.diskBuf = append(m.diskBuf, src...)
+	case len(m.diskBuf) > 0 && off >= bufOff && end <= m.diskSize:
+		copy(m.diskBuf[off-bufOff:], src)
+	default:
+		if end > bufOff {
+			if err := m.flushDiskBuf(); err != nil {
+				return err
+			}
+		}
+		if _, err := m.disk.WriteAt(src, m.diskOff+off); err != nil {
+			return m.broken(err)
+		}
+	}
+	m.diskSize = max(m.diskSize, end)
+	return nil
 }
 
 // ReadDisk reads into dst from the disk-only file at offset off.
@@ -756,6 +824,25 @@ func (m *Mem) ReadDisk(dst []byte, off int64) error {
 	if len(dst) == 0 {
 		return nil
 	}
+	if len(m.diskBuf) > 0 {
+		bufOff := m.diskSize - int64(len(m.diskBuf))
+		if off+int64(len(dst)) > bufOff {
+			if off >= bufOff {
+				copy(dst, m.diskBuf[off-bufOff:])
+				return nil
+			}
+			n := int(bufOff - off)
+			if err := m.readDisk(dst[:n], off); err != nil {
+				return err
+			}
+			copy(dst[n:], m.diskBuf)
+			return nil
+		}
+	}
+	return m.readDisk(dst, off)
+}
+
+func (m *Mem) readDisk(dst []byte, off int64) error {
 	_, err := m.disk.ReadAt(dst, m.diskOff+off)
 	if err != nil {
 		if err == io.EOF {
@@ -828,6 +915,9 @@ func (m *Mem) mutate(off uint64, src []byte, commit func() error) error {
 // If there is an active mutation group, only the buffer before
 // that group is written.
 func (m *Mem) flushPatch(needSpace bool) error {
+	if err := m.flushDiskBuf(); err != nil {
+		return err
+	}
 	var p []byte
 	if m.group >= 0 {
 		// Can only write up to m.group, but final mem len is already there.
@@ -1145,6 +1235,7 @@ func (m *Mem) sync(w *writer) error {
 func (m *Mem) Release() error {
 	// Collect errors as we go, but make sure to reach end. No early returns.
 	m.Sync()
+	m.diskBuf = nil
 	if m.mem != nil {
 		if err := m.span.Release(); err != nil {
 			m.broken(err)
