@@ -11,9 +11,13 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"testing"
@@ -23,7 +27,7 @@ import (
 // open reserves a large address space span, and on macOS these collide with
 // the race detector's fixed heap layout, crashing the runtime with "too many
 // address space collisions for -race mode".
-func skipIfRaceDarwin(t *testing.T) {
+func skipIfRaceDarwin(t testing.TB) {
 	if raceEnabled && runtime.GOOS == "darwin" {
 		t.Skip("skipping under the race detector on macOS")
 	}
@@ -41,13 +45,16 @@ func testRecovery(t *testing.T) {
 
 	oldPatch := maxPatch
 	oldMem := maxMem
+	oldDiskBuf := maxDiskBuf
 	defer func() {
 		maxPatch = oldPatch
 		maxMem = oldMem
+		maxDiskBuf = oldDiskBuf
 	}()
 
 	maxPatch = 256
 	maxMem = 1 << 20
+	maxDiskBuf = 16
 
 	tt := &tester{t: t}
 	for i := range tt.file {
@@ -549,8 +556,10 @@ func (tt *tester) markOK() {
 	}
 
 	if tt.mem.disk != nil && size > 0 {
+		// Read logical disk content via ReadDisk so bytes still pending in
+		// m.diskBuf (which recovery replays from the patch log) are recorded.
 		data := make([]byte, size)
-		tt.mem.disk.ReadAt(data, tt.mem.diskOff)
+		tt.mem.ReadDisk(data, 0)
 
 		for _, sizes := range tt.validDisk {
 			for s, vd := range sizes {
@@ -672,9 +681,393 @@ func frameEnd(magic string, file File) int64 {
 	}
 }
 
-func check(t *testing.T, err error) {
+func check(t testing.TB, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+type countingFile struct {
+	File
+	writes int
+	err    error
+}
+
+func (c *countingFile) WriteAt(b []byte, off int64) (int, error) {
+	c.writes++
+	if c.err != nil {
+		return 0, c.err
+	}
+	return c.File.WriteAt(b, off)
+}
+
+func openDiskFiles(tb testing.TB, dir string, flag int) (*os.File, *os.File, *os.File) {
+	tb.Helper()
+	f1, err := os.OpenFile(filepath.Join(dir, "tree1"), flag, 0o666)
+	check(tb, err)
+	f2, err := os.OpenFile(filepath.Join(dir, "tree2"), flag, 0o666)
+	if err != nil {
+		f1.Close()
+		tb.Fatal(err)
+	}
+	disk, err := os.OpenFile(filepath.Join(dir, "disk"), flag, 0o666)
+	if err != nil {
+		f1.Close()
+		f2.Close()
+		tb.Fatal(err)
+	}
+	return f1, f2, disk
+}
+
+func TestDiskWriteAndReplayCoalescing(t *testing.T) {
+	skipIfRaceDarwin(t)
+	oldMem := SetMaxMem(64 << 20)
+	defer SetMaxMem(oldMem)
+
+	dir := t.TempDir()
+	f1, f2, diskFile := openDiskFiles(t, dir, os.O_RDWR|os.O_CREATE|os.O_EXCL)
+	disk := &countingFile{File: diskFile}
+	m, err := Create("magic", f1, f2, disk)
+	check(t, err)
+	// Keep len(m.mem) > 2x patch bytes so Sync does not compact away disk patches.
+	_, err = m.Expand(1 << 20)
+	check(t, err)
+	disk.writes = 0
+
+	var shadow []byte
+	r := rand.New(rand.NewPCG(11, 22))
+
+	verifyReads := func(stage string) {
+		t.Helper()
+		if len(shadow) == 0 {
+			return
+		}
+		for range 32 {
+			off := int64(r.IntN(len(shadow)))
+			n := 1 + r.IntN(len(shadow)-int(off))
+			got := make([]byte, n)
+			if err := m.ReadDisk(got, off); err != nil {
+				t.Fatalf("%s: ReadDisk(off=%d, len=%d): %v", stage, off, n, err)
+			}
+			if !bytes.Equal(got, shadow[off:off+int64(n)]) {
+				t.Fatalf("%s: ReadDisk mismatch at off=%d len=%d", stage, off, n)
+			}
+		}
+		got := make([]byte, len(shadow))
+		check(t, m.ReadDisk(got, 0))
+		if !bytes.Equal(got, shadow) {
+			t.Fatalf("%s: full ReadDisk mismatch", stage)
+		}
+	}
+
+	// Append 4,000 small records (~180 KiB -> ~3 buffer flushes instead of 4,000 writes).
+	for i := range 4000 {
+		rec := make([]byte, 1+r.IntN(90))
+		for j := range rec {
+			rec[j] = byte(i + j)
+		}
+		check(t, m.WriteDisk(rec, m.DiskSize()))
+		shadow = append(shadow, rec...)
+		if i%97 == 0 {
+			verifyReads("during appends")
+		}
+	}
+	if disk.writes > 10 {
+		t.Fatalf("expected coalesced append writes <= 10, got %d", disk.writes)
+	}
+	verifyReads("after appends")
+
+	// Interleave contiguous appends with non-overlapping pre-buffer overwrites
+	// and verify the overwrites do not flush pending appends.
+	disk.writes = 0
+	for i := range 50 {
+		app := bytes.Repeat([]byte{byte('a' + i%26)}, 10)
+		check(t, m.WriteDisk(app, m.DiskSize()))
+		shadow = append(shadow, app...)
+
+		ov := bytes.Repeat([]byte{byte(i)}, 8)
+		check(t, m.WriteDisk(ov, int64(i*8)))
+		copy(shadow[i*8:], ov)
+	}
+	if disk.writes != 50 {
+		t.Fatalf("interleaved pre-buffer overwrites caused %d disk writes, want 50", disk.writes)
+	}
+	verifyReads("after interleaved overwrites")
+
+	// Also overwrite inside the pending tail buffer (zero disk writes).
+	disk.writes = 0
+	tailOff := m.DiskSize() - 16
+	tailOv := bytes.Repeat([]byte{0xC0}, 12)
+	check(t, m.WriteDisk(tailOv, tailOff))
+	copy(shadow[tailOff:], tailOv)
+	if disk.writes != 0 {
+		t.Fatalf("in-buffer overwrite caused %d disk writes, want 0", disk.writes)
+	}
+	verifyReads("after in-buffer overwrite")
+
+	check(t, m.Sync())
+	verifyReads("after Sync")
+	check(t, m.Release())
+	check(t, m.UnsafeUnmap())
+	_ = f1.Close()
+	_ = f2.Close()
+	_ = diskFile.Close()
+
+	// Reopen and verify that patch replay coalesces the appends too.
+	f1, f2, diskFile = openDiskFiles(t, dir, os.O_RDWR)
+	defer f1.Close()
+	defer f2.Close()
+	defer diskFile.Close()
+	disk = &countingFile{File: diskFile}
+
+	m2, err := Open("magic", f1, f2, disk)
+	check(t, err)
+	defer func() {
+		check(t, m2.Release())
+		check(t, m2.UnsafeUnmap())
+	}()
+
+	// ~3-4 coalesced append flushes + 50 pre-buffer overwrites << 4,101 unbuffered writes.
+	if disk.writes == 0 || disk.writes > 70 {
+		t.Fatalf("expected replay disk WriteAt calls in [1, 70], got %d", disk.writes)
+	}
+	if m2.DiskSize() != int64(len(shadow)) {
+		t.Fatalf("after reopen DiskSize = %d, want %d", m2.DiskSize(), len(shadow))
+	}
+	got := make([]byte, len(shadow))
+	check(t, m2.ReadDisk(got, 0))
+	if !bytes.Equal(got, shadow) {
+		t.Fatal("content mismatch after reopen")
+	}
+}
+
+func TestDiskWriteEdgeCases(t *testing.T) {
+	skipIfRaceDarwin(t)
+	oldMem := SetMaxMem(64 << 20)
+	defer SetMaxMem(oldMem)
+
+	dir := t.TempDir()
+	f1, f2, diskFile := openDiskFiles(t, dir, os.O_RDWR|os.O_CREATE|os.O_EXCL)
+	defer f1.Close()
+	defer f2.Close()
+	defer diskFile.Close()
+	disk := &countingFile{File: diskFile}
+
+	m, err := Create("magic", f1, f2, disk)
+	check(t, err)
+	defer func() {
+		_ = m.Release()
+		_ = m.UnsafeUnmap()
+	}()
+
+	assertDisk := func(stage string, want []byte) {
+		t.Helper()
+		if m.DiskSize() != int64(len(want)) {
+			t.Fatalf("%s: DiskSize = %d, want %d", stage, m.DiskSize(), len(want))
+		}
+		got := make([]byte, len(want))
+		check(t, m.ReadDisk(got, 0))
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%s: disk content mismatch", stage)
+		}
+	}
+
+	// 1. Gap write with empty diskBuf (after Sync).
+	head := bytes.Repeat([]byte{'A'}, 100)
+	check(t, m.WriteDisk(head, 0))
+	check(t, m.Sync())
+
+	tail := bytes.Repeat([]byte{'B'}, 20)
+	check(t, m.WriteDisk(tail, 200))
+	want := make([]byte, 220)
+	copy(want[:100], head)
+	copy(want[200:], tail)
+	assertDisk("gap write after sync", want)
+
+	// 2. Gap write while diskBuf is non-empty.
+	bufTail := bytes.Repeat([]byte{'C'}, 40)
+	check(t, m.WriteDisk(bufTail, m.DiskSize()))
+	want = append(want, bufTail...)
+
+	afterGap := bytes.Repeat([]byte{'D'}, 16)
+	check(t, m.WriteDisk(afterGap, 300))
+	want = append(want, make([]byte, 300-len(want))...)
+	want = append(want, afterGap...)
+	assertDisk("gap write with non-empty diskBuf", want)
+
+	// 3. Overwrite straddling bufOff (flushed prefix + buffered tail).
+	more := bytes.Repeat([]byte{'E'}, 40)
+	check(t, m.WriteDisk(more, m.DiskSize()))
+	want = append(want, more...)
+
+	straddle := bytes.Repeat([]byte{'F'}, 20)
+	check(t, m.WriteDisk(straddle, 306))
+	copy(want[306:326], straddle)
+	assertDisk("straddling overwrite", want)
+
+	// 4. Overwrite starting inside diskBuf and extending past DiskSize.
+	more2 := bytes.Repeat([]byte{'G'}, 30)
+	check(t, m.WriteDisk(more2, m.DiskSize()))
+	want = append(want, more2...)
+
+	extOff := m.DiskSize() - 10
+	extData := bytes.Repeat([]byte{'H'}, 25)
+	check(t, m.WriteDisk(extData, extOff))
+	want = append(want[:extOff], extData...)
+	assertDisk("in-buffer overwrite extending past DiskSize", want)
+
+	// 5. Large contiguous append (>= maxDiskBuf) while diskBuf is non-empty.
+	small := bytes.Repeat([]byte{'K'}, 16)
+	check(t, m.WriteDisk(small, m.DiskSize()))
+	want = append(want, small...)
+	large := bytes.Repeat([]byte{'L'}, maxDiskBuf+128)
+	check(t, m.WriteDisk(large, m.DiskSize()))
+	want = append(want, large...)
+	assertDisk("large contiguous append", want)
+
+	// 6. Invalid offsets rejected without poisoning m or corrupting header.
+	check(t, m.WriteDisk([]byte("tail"), m.DiskSize()))
+	want = append(want, []byte("tail")...)
+	if err := m.WriteDisk([]byte("neg"), -1); err == nil {
+		t.Fatal("WriteDisk(off=-1) succeeded, want error")
+	}
+	if err := m.WriteDisk([]byte("ovf"), math.MaxInt64); err == nil {
+		t.Fatal("WriteDisk(off=MaxInt64) succeeded, want error")
+	}
+	if err := m.WriteDisk([]byte("ovf2"), math.MaxInt64-m.diskOff); err == nil {
+		t.Fatal("WriteDisk(off=MaxInt64-diskOff) succeeded, want error")
+	}
+	assertDisk("after rejected WriteDisk calls", want)
+
+	// 7. WriteAt error inside flushDiskBuf seals m cleanly through Release.
+	diskErr := errors.New("injected disk write error")
+	disk.err = diskErr
+	if err := m.Sync(); !errors.Is(err, diskErr) {
+		t.Fatalf("Sync after injected disk error = %v, want %v", err, diskErr)
+	}
+	if err := m.Release(); !errors.Is(err, diskErr) {
+		t.Fatalf("Release after injected disk error = %v, want %v", err, diskErr)
+	}
+}
+
+func TestWriteDiskNoDiskFile(t *testing.T) {
+	skipIfRaceDarwin(t)
+	oldMem := SetMaxMem(64 << 20)
+	defer SetMaxMem(oldMem)
+
+	var f [2]testFile
+	tt := &tester{t: t}
+	f[0].tester = tt
+	f[1].tester = tt
+
+	m, err := Create("magic", &f[0], &f[1], nil)
+	check(t, err)
+	defer func() {
+		check(t, m.Release())
+		check(t, m.UnsafeUnmap())
+	}()
+
+	if err := m.WriteDisk([]byte("hello"), 0); err == nil {
+		t.Fatal("WriteDisk with nil disk succeeded, want error")
+	}
+	check(t, m.Sync())
+
+	// Also verify Open rejects a disk patch when disk == nil.
+	var df [2]testFile
+	var d testFile
+	d.isDisk = true
+	df[0].tester = tt
+	df[1].tester = tt
+	d.tester = tt
+	mDisk, err := Create("magic", &df[0], &df[1], &d)
+	check(t, err)
+	_, err = mDisk.Expand(4096)
+	check(t, err)
+	check(t, mDisk.WriteDisk([]byte("payload"), 0))
+	check(t, mDisk.Sync())
+	check(t, mDisk.Release())
+	check(t, mDisk.UnsafeUnmap())
+
+	if _, err := Open("magic", df[0].clone(), df[1].clone(), nil); !errors.Is(err, errCorrupt) {
+		t.Fatalf("Open(disk=nil) on file with disk patches = %v, want errCorrupt", err)
+	}
+}
+
+func BenchmarkDiskWriteAndReplay(b *testing.B) {
+	skipIfRaceDarwin(b)
+	oldMem := SetMaxMem(64 << 20)
+	defer SetMaxMem(oldMem)
+
+	const numRecs = 10_000
+	rec := bytes.Repeat([]byte{'x'}, 60)
+
+	b.Run("Write_10K", func(b *testing.B) {
+		dir := b.TempDir()
+		b.ReportAllocs()
+		for b.Loop() {
+			b.StopTimer()
+			f1, f2, disk := openDiskFiles(b, dir, os.O_RDWR|os.O_CREATE|os.O_TRUNC)
+			m, err := Create("magic", f1, f2, disk)
+			check(b, err)
+			// Touch m.mem so Release/UnsafeUnmap unmaps the reserved span each iteration.
+			_, err = m.Expand(1)
+			check(b, err)
+			b.StartTimer()
+
+			for range numRecs {
+				check(b, m.WriteDisk(rec, m.DiskSize()))
+			}
+			check(b, m.Sync())
+
+			b.StopTimer()
+			_ = m.Release()
+			_ = m.UnsafeUnmap()
+			_ = f1.Close()
+			_ = f2.Close()
+			_ = disk.Close()
+			b.StartTimer()
+		}
+	})
+
+	b.Run("OpenReplay_10K", func(b *testing.B) {
+		dir := b.TempDir()
+		f1, f2, diskFile := openDiskFiles(b, dir, os.O_RDWR|os.O_CREATE|os.O_EXCL)
+		m, err := Create("magic", f1, f2, diskFile)
+		check(b, err)
+		// Keep len(m.mem) > 2x patch bytes so Sync does not compact away disk patches.
+		_, err = m.Expand(2 << 20)
+		check(b, err)
+		for range numRecs {
+			check(b, m.WriteDisk(rec, m.DiskSize()))
+		}
+		check(b, m.Sync())
+		_ = m.Release()
+		_ = m.UnsafeUnmap()
+		_ = f1.Close()
+		_ = f2.Close()
+		_ = diskFile.Close()
+
+		b.ReportAllocs()
+		for b.Loop() {
+			b.StopTimer()
+			f1, f2, diskFile := openDiskFiles(b, dir, os.O_RDWR)
+			disk := &countingFile{File: diskFile}
+			b.StartTimer()
+
+			m2, err := Open("magic", f1, f2, disk)
+			check(b, err)
+			if disk.writes == 0 {
+				b.Fatal("expected disk patches to be replayed, got 0 WriteAt calls")
+			}
+
+			b.StopTimer()
+			_ = m2.Release()
+			_ = m2.UnsafeUnmap()
+			_ = f1.Close()
+			_ = f2.Close()
+			_ = diskFile.Close()
+			b.StartTimer()
+		}
+	})
 }
