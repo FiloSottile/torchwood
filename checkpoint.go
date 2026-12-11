@@ -57,7 +57,7 @@ func ParseCheckpoint(text string) (Checkpoint, error) {
 		return Checkpoint{}, errors.New("malformed checkpoint")
 	}
 
-	h, err := base64.StdEncoding.DecodeString(lines[2])
+	h, err := base64.StdEncoding.Strict().DecodeString(lines[2])
 	if err != nil || len(h) != tlog.HashSize {
 		return Checkpoint{}, errors.New("malformed checkpoint")
 	}
